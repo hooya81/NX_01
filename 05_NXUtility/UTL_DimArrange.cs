@@ -8,8 +8,9 @@
 //      수동정렬 = 치수만 고를 수 있다. 고른 치수만 정리하고, 고르지 않은 치수는 건드리지 않는다.
 //                 '가장 안쪽 치수 위치 유지' 를 켜면 첫 줄 거리 대신, 고른 치수 중 형상에 가장 가까운 치수 자리가 첫 줄이 된다.
 //   ① 정리할 대상을 고른다. 여러 개 가능.
-//   ② 첫 줄 거리 · 줄 간격 (시트 mm). 고르거나 값을 바꾸면 바로 옮겨서 보여 준다.
-//   OK = 확정 / Apply = 확정하고 다음 대상 / Cancel = 원래 자리로. 확정 한 번 = Undo 하나 ("치수 간격 정리").
+//   ② 첫 줄 거리 · 줄 간격 (시트 mm). 고르거나 값을 바꾸면 몇 개가 몇 줄로 정리될지 계산만 해서 보여 준다.
+//      치수는 OK / Apply 를 눌렀을 때 옮긴다.
+//   OK = 옮기고 닫기 / Apply = 옮기고 다음 대상 / Cancel = 옮기지 않고 닫기. 확정 한 번 = Undo 하나 ("치수 간격 정리").
 //
 // 정리 규칙
 //   - 대상은 선형 치수 (수평·수직·평행·수직거리·원통형). 각도·반지름·지름·좌표·모따기 치수는 손대지 않는다.
@@ -201,28 +202,46 @@ public class UTL_DimArrange
                 bool man = IsManual();
                 if (man != curManual)
                 {
-                    // 방식이 바뀌면 미리 옮긴 것을 되돌리고 고른 것을 비움 (뷰가 골라진 채로 수동이 되지 않게)
-                    Arranger.Restore(moved, offsets);
+                    // 방식이 바뀌면 고른 것을 비움 (뷰가 골라진 채로 수동이 되지 않게)
                     curManual = man;
                     SetFilter(man);
                     try { selTarget.SetSelectedObjects(new TaggedObject[0]); selTarget.Focus(); } catch { }
                 }
                 ShowModeBlocks();
             }
-            Preview(Picked(), dblFirst.Value, dblPitch.Value);
+            Check(Picked(), dblFirst.Value, dblPitch.Value);   // 계산만, 옮기지 않음
         }
         catch (Exception ex) { Say("오류: " + ex.Message); Log("오류 " + ex); }
         return 0;
     }
     int Apply()
     {
-        Commit();
+        string r = Run();
         NewMark();
         try { selTarget.SetSelectedObjects(new TaggedObject[0]); selTarget.Focus(); } catch { }
-        Say(IsManual() ? "확정했습니다. 다음 치수를 고르세요" : "확정했습니다. 다음 뷰나 치수를 고르세요");
+        Say(r + (IsManual() ? " — 다음 치수를 고르세요" : " — 다음 뷰나 치수를 고르세요"));
         return 0;
     }
-    int Ok() { Commit(); return 0; }
+    int Ok() { Run(); return 0; }
+    // OK / Apply: 지금 고른 것과 값으로 실제로 옮기고 확정 (Undo 하나)
+    string Run()
+    {
+        try
+        {
+            TaggedObject[] picked = Picked();
+            if (picked.Length == 0) { Commit(); return "고른 것이 없어 옮기지 않았습니다"; }
+            string sum = Preview(picked, dblFirst.Value, dblPitch.Value);
+            Commit();
+            return "적용: " + sum;
+        }
+        catch (Exception ex)
+        {
+            Arranger.Restore(moved, offsets);
+            DropMark();
+            Say("오류: " + ex.Message); Log("오류 " + ex);
+            return "오류로 되돌렸습니다: " + ex.Message;
+        }
+    }
     int Cancel() { Arranger.Restore(moved, offsets); DropMark(); return 0; }
     int Close() { Arranger.Restore(moved, offsets); DropMark(); return 0; }
 
@@ -246,7 +265,20 @@ public class UTL_DimArrange
     static void Log(string m) { try { s.LogFile.WriteLine("UTL_DimArrange: " + m); } catch { } }
 
     // ================= 흐름 (대화상자 없이도 부를 수 있게 public) =================
-    // 앞서 미리 옮긴 것을 되돌리고, 지금 고른 것으로 다시 계산해 옮긴다.
+    // 계산만 해서 결과를 보여 줌 (대화상자에서 고르거나 값을 바꿀 때). 치수는 옮기지 않는다.
+    public string Check(TaggedObject[] picked, double first, double pitch)
+    {
+        if (picked == null || picked.Length == 0) { Say(dlg != null ? PickCue() : "정리할 뷰나 치수를 고르세요"); return LastSay; }
+        if (first < 0 || pitch <= 0) { Say("첫 줄 거리는 0 이상, 줄 간격은 0 보다 크게 넣으세요"); return LastSay; }
+        arr.First = first; arr.Pitch = pitch;
+        arr.Manual = dlg != null && IsManual();
+        arr.KeepFirst = arr.Manual && KeepFirst();
+        Arranger.Plan pl = arr.Make(p, picked);
+        int n = pl.Items.Count(i => i.Side != 0 && Math.Abs(i.Delta) >= 0.005);
+        Say((arr.Manual ? "[수동] " : "") + pl.Summary() + (n > 0 ? " — OK/Apply 를 누르면 옮깁니다" : " — 옮길 치수 없음"));
+        return LastSay;
+    }
+    // 앞서 옮긴 것을 되돌리고, 지금 고른 것으로 다시 계산해 옮긴다. (OK / Apply 에서 부름)
     public string Preview(TaggedObject[] picked, double first, double pitch)
     {
         Arranger.Restore(moved, offsets);
@@ -331,7 +363,7 @@ public class UTL_DimArrange
                 var outer = Items.Where(i => i.Side != 0).ToList();
                 if (Items.Count == 0 && Skipped.Count == 0) return "고른 것에 치수가 없습니다";
                 StringBuilder t = new StringBuilder();
-                int mv = outer.Count(i => i.Moved);
+                int mv = outer.Count(i => Math.Abs(i.Delta) >= 0.005);   // 옮길(옮긴) 치수
                 t.Append("정리 " + outer.Count + "개 (옮김 " + mv + ")");
                 var sides = outer.GroupBy(i => i.SideName).Select(g => g.Key + " " + (g.Max(i => i.Level) + 1) + "줄");
                 if (outer.Count > 0) t.Append(" — " + string.Join(", ", sides));
