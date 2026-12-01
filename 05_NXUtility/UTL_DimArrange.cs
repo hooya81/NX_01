@@ -11,6 +11,8 @@
 //   ② 첫 줄 거리 · 줄 간격 (시트 mm). 고르거나 값을 바꾸면 몇 개가 몇 줄로 정리될지 계산만 해서 보여 준다.
 //      치수는 OK / Apply 를 눌렀을 때 옮긴다.
 //   OK = 옮기고 닫기 / Apply = 옮기고 다음 대상 / Cancel = 옮기지 않고 닫기. 확정 한 번 = Undo 하나 ("치수 간격 정리").
+//   OK / Apply 때 정리한 치수를 뷰마다 수평 그룹(DIMARR_H_뷰이름)과 수직 그룹(DIMARR_V_뷰이름)으로 묶는다.
+//      같은 이름의 그룹이 있으면 거기에 더하고, 없으면 새로 만든다.
 //
 // 정리 규칙
 //   - 대상은 선형 치수 (수평·수직·평행·수직거리·원통형). 각도·반지름·지름·좌표·모따기 치수는 손대지 않는다.
@@ -58,6 +60,7 @@ public class UTL_DimArrange
     readonly Dictionary<Tag, Point3d> moved = new Dictionary<Tag, Point3d>();   // 미리 옮긴 치수의 원래 원점
     readonly Dictionary<Tag, double> offsets = new Dictionary<Tag, double>();   // 간격값을 바꾼 Baseline 세트의 원래 간격값
     readonly Arranger arr = new Arranger();
+    Arranger.Plan lastPlan;        // 마지막으로 옮긴 계획 (OK / Apply 때 그룹 만들기에 씀)
     public string LastSay = "";
     static readonly string[] ModeNames = { "자동정렬", "수동정렬" };
     bool curManual;                // 지금 선택 필터가 맞춰진 방식
@@ -230,9 +233,11 @@ public class UTL_DimArrange
         {
             TaggedObject[] picked = Picked();
             if (picked.Length == 0) { Commit(); return "고른 것이 없어 옮기지 않았습니다"; }
+            lastPlan = null;
             string sum = Preview(picked, dblFirst.Value, dblPitch.Value);
+            string grp = lastPlan != null ? Arranger.GroupDims(p, lastPlan) : "";
             Commit();
-            return "적용: " + sum;
+            return "적용: " + sum + grp;
         }
         catch (Exception ex)
         {
@@ -289,6 +294,7 @@ public class UTL_DimArrange
         arr.KeepFirst = arr.Manual && KeepFirst();
         Arranger.Plan pl = arr.Make(p, picked);
         arr.Apply(pl, moved, offsets);
+        lastPlan = pl;
         Say((arr.Manual ? "[수동] " : "") + pl.Summary());
         Log(pl.Summary());
         return LastSay;
@@ -633,6 +639,82 @@ public class UTL_DimArrange
                 Item now = Read(it.D.OwningPart as Part, it.D, it.V, out why);
                 if (now == null || Math.Abs(now.Pos - it.Target) > Done) { it.Off = true; if (now != null) it.Pos = now.Pos; }
             }
+        }
+        // 정리한 치수(형상 바깥)를 뷰마다 수평 / 수직 그룹으로 묶음. 같은 이름 그룹이 있으면 거기에 더함.
+        // 그룹 이름: DIMARR_H_뷰이름 (치수선이 가로 = 수평 치수), DIMARR_V_뷰이름 (치수선이 세로 = 수직 치수)
+        public static string GroupDims(Part part, Plan pl)
+        {
+            int made = 0, added = 0, failed = 0;
+            var names = new List<string>();
+            foreach (var g in pl.Items.Where(i => i.Side != 0).GroupBy(i => new { V = i.V.Tag, i.Horiz }))
+            {
+                Item first = g.First();
+                string name = GroupName(first.V, first.Horiz);
+                Tag grp = FindGroup(name);
+                var add = new List<Tag>();
+                foreach (Item it in g)
+                {
+                    if (grp != Tag.Null && InGroup(it.D.Tag, grp)) continue;   // 이미 들어 있음
+                    add.Add(it.D.Tag);
+                }
+                if (add.Count == 0) continue;
+                try
+                {
+                    if (grp == Tag.Null)
+                    {
+                        ufs.Group.CreateGroup(add.ToArray(), add.Count, out grp);
+                        ufs.Obj.SetName(grp, name);
+                        made++; added += add.Count;
+                    }
+                    else
+                        foreach (Tag t in add)
+                        {
+                            try { ufs.Group.AddMemberToGroup(t, grp); added++; }
+                            catch { failed++; }
+                        }
+                    names.Add(name);
+                }
+                catch (Exception ex) { failed += add.Count; try { s.LogFile.WriteLine("UTL_DimArrange: 그룹 실패 " + name + " " + ex.Message); } catch { } }
+            }
+            if (names.Count == 0 && failed == 0) return "";
+            string r = " · 그룹 " + string.Join(", ", names) + " (" + added + "개" + (made > 0 ? ", 새 그룹 " + made : "") + ")";
+            if (failed > 0) r += " · 그룹에 못 넣은 치수 " + failed;
+            return r;
+        }
+        static string GroupName(DraftingView v, bool horiz)
+        {
+            string vn = (v.Name ?? "VIEW").ToUpperInvariant();
+            var sb = new StringBuilder();
+            foreach (char c in vn) sb.Append(char.IsLetterOrDigit(c) && c < 128 ? c : '_');   // 이름은 영문·숫자·_ 만
+            return (horiz ? "DIMARR_H_" : "DIMARR_V_") + sb;
+        }
+        // 작업 파트에서 이 이름의 그룹 찾기
+        static Tag FindGroup(string name)
+        {
+            Tag t = Tag.Null;
+            try
+            {
+                while (true)
+                {
+                    ufs.Obj.CycleByName(name, ref t);
+                    if (t == Tag.Null) break;
+                    int ty, st;
+                    ufs.Obj.AskTypeAndSubtype(t, out ty, out st);
+                    if (ty == UFConstants.UF_group_type) return t;
+                }
+            }
+            catch { }
+            return Tag.Null;
+        }
+        static bool InGroup(Tag member, Tag grp)
+        {
+            try
+            {
+                int n; Tag[] mem;
+                ufs.Group.AskGroupData(grp, out mem, out n);
+                return mem != null && mem.Contains(member);
+            }
+            catch { return false; }
         }
         public static void Restore(Dictionary<Tag, Point3d> orig, Dictionary<Tag, double> origOffset)
         {
