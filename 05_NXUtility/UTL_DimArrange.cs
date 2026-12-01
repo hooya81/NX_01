@@ -11,8 +11,12 @@
 //   ② 첫 줄 거리 · 줄 간격 (시트 mm). 고르거나 값을 바꾸면 몇 개가 몇 줄로 정리될지 계산만 해서 보여 준다.
 //      치수는 OK / Apply 를 눌렀을 때 옮긴다.
 //   OK = 옮기고 닫기 / Apply = 옮기고 다음 대상 / Cancel = 옮기지 않고 닫기. 확정 한 번 = Undo 하나 ("치수 간격 정리").
-//   OK / Apply 때 정리한 치수를 뷰마다 수평 그룹(DIMARR_H_뷰이름)과 수직 그룹(DIMARR_V_뷰이름)으로 묶는다.
-//      같은 이름의 그룹이 있으면 거기에 더하고, 없으면 새로 만든다.
+//   OK / Apply 때 정리한 수평·수직 치수 중 세트로 묶을 수 있는 것은 DimensionSet 으로 다시 만든다.
+//      - Chain   : 같은 줄에서 끝이 이어지는 치수 2개 이상
+//      - Baseline: 한쪽 끝(기준점)이 같고, 짧은 것부터 바로 바깥 줄로 이어 쌓인 치수 2개 이상 (세트 간격 = 줄 간격)
+//      - 같은 뷰·같은 종류(수평/수직)·같은 쪽끼리만 묶는다. 이미 세트에 든 치수, 평행·수직거리·원통형 치수는 그대로.
+//      - NX 에 기존 치수를 세트에 넣는 함수가 없어, 원래 치수와 같은 연관(재는 대상)으로 세트를 새로 만들고
+//        스타일·덧붙인 글자를 옮긴 뒤 원래 치수를 지운다. 세트 만들기에 실패하면 원래 치수를 그대로 둔다.
 //
 // 정리 규칙
 //   - 대상은 선형 치수 (수평·수직·평행·수직거리·원통형). 각도·반지름·지름·좌표·모따기 치수는 손대지 않는다.
@@ -60,7 +64,7 @@ public class UTL_DimArrange
     readonly Dictionary<Tag, Point3d> moved = new Dictionary<Tag, Point3d>();   // 미리 옮긴 치수의 원래 원점
     readonly Dictionary<Tag, double> offsets = new Dictionary<Tag, double>();   // 간격값을 바꾼 Baseline 세트의 원래 간격값
     readonly Arranger arr = new Arranger();
-    Arranger.Plan lastPlan;        // 마지막으로 옮긴 계획 (OK / Apply 때 그룹 만들기에 씀)
+    Arranger.Plan lastPlan;        // 마지막으로 옮긴 계획 (OK / Apply 때 치수 세트 만들기에 씀)
     public string LastSay = "";
     static readonly string[] ModeNames = { "자동정렬", "수동정렬" };
     bool curManual;                // 지금 선택 필터가 맞춰진 방식
@@ -235,13 +239,25 @@ public class UTL_DimArrange
             if (picked.Length == 0) { Commit(); return "고른 것이 없어 옮기지 않았습니다"; }
             lastPlan = null;
             string sum = Preview(picked, dblFirst.Value, dblPitch.Value);
-            string grp = lastPlan != null ? Arranger.GroupDims(p, lastPlan) : "";
-            Commit();
-            return "적용: " + sum + grp;
+            int nSet = 0;
+            string sets = "";
+            if (lastPlan != null)
+            {
+                var sp = Arranger.PlanSets(p, lastPlan);
+                sets = Arranger.MakeSets(p, sp, arr.Pitch, out nSet);
+                // 세트로 다시 만든 치수는 지워졌으므로 되돌리기 목록에서 뺌
+                foreach (var x in sp) foreach (var it in x.M) if (x.Done) moved.Remove(it.D.Tag);
+            }
+            Commit(nSet);
+            return "적용: " + sum + sets;
         }
         catch (Exception ex)
         {
-            Arranger.Restore(moved, offsets);
+            // 지우고 새로 만든 것까지 되돌리려면 Undo 표시로 돌아가는 게 가장 확실
+            bool undone = false;
+            if (hasMark) { try { s.UndoToMark(mark, null); undone = true; } catch { } }
+            if (!undone) Arranger.Restore(moved, offsets);
+            moved.Clear(); offsets.Clear();
             DropMark();
             Say("오류: " + ex.Message); Log("오류 " + ex);
             return "오류로 되돌렸습니다: " + ex.Message;
@@ -280,7 +296,10 @@ public class UTL_DimArrange
         arr.KeepFirst = arr.Manual && KeepFirst();
         Arranger.Plan pl = arr.Make(p, picked);
         int n = pl.Items.Count(i => i.Side != 0 && Math.Abs(i.Delta) >= 0.005);
-        Say((arr.Manual ? "[수동] " : "") + pl.Summary() + (n > 0 ? " — OK/Apply 를 누르면 옮깁니다" : " — 옮길 치수 없음"));
+        var sp = Arranger.PlanSets(p, pl);
+        int nc = sp.Count(x => x.Chain), nb = sp.Count - nc;
+        string st = sp.Count > 0 ? " · 세트로 묶을 것 Chain " + nc + ", Baseline " + nb : "";
+        Say((arr.Manual ? "[수동] " : "") + pl.Summary() + st + (n > 0 || sp.Count > 0 ? " — OK/Apply 를 누르면 적용합니다" : " — 바꿀 것 없음"));
         return LastSay;
     }
     // 앞서 옮긴 것을 되돌리고, 지금 고른 것으로 다시 계산해 옮긴다. (OK / Apply 에서 부름)
@@ -299,9 +318,9 @@ public class UTL_DimArrange
         Log(pl.Summary());
         return LastSay;
     }
-    public string Commit()
+    public string Commit(int extra = 0)   // extra = 옮기기 말고 바뀐 것 (만든 치수 세트 수)
     {
-        int n = moved.Count;
+        int n = moved.Count + extra;
         moved.Clear(); offsets.Clear();
         if (n == 0) DropMark();
         else
@@ -355,6 +374,7 @@ public class UTL_DimArrange
             public int Side;                                  // +1 위/오른쪽, -1 아래/왼쪽, 0 형상 안
             public double Edge, Dist, Target, Delta;
             public int Level = -1;
+            public int Sub;                                   // UF 치수 subtype (1 수평, 2 수직, ...)
             public bool Moved, Off;                           // 옮김 / 옮겼는데 목표에 안 옴
             public double Len { get { return B - A; } }
             public string SideName { get { return Side == 0 ? "형상 안" : Horiz ? (Side > 0 ? "위" : "아래") : (Side > 0 ? "오른쪽" : "왼쪽"); } }
@@ -470,7 +490,7 @@ public class UTL_DimArrange
                     if (dl.Count < 2) { why = "치수선을 못 읽음"; return null; }
                     FarPair(dl, out a1, out a2);
                 }
-                Item it = new Item { D = d, V = v, Name = NameOf(d) };
+                Item it = new Item { D = d, V = v, Name = NameOf(d), Sub = st };
                 if (Math.Abs(a1.Y - a2.Y) < 0.01 && Math.Abs(a1.X - a2.X) > 0.01) { it.Horiz = true; it.A = Math.Min(a1.X, a2.X); it.B = Math.Max(a1.X, a2.X); it.Pos = a1.Y; }
                 else if (Math.Abs(a1.X - a2.X) < 0.01 && Math.Abs(a1.Y - a2.Y) > 0.01) { it.Horiz = false; it.A = Math.Min(a1.Y, a2.Y); it.B = Math.Max(a1.Y, a2.Y); it.Pos = a1.X; }
                 else { why = "치수선이 기울어짐"; return null; }
@@ -640,82 +660,164 @@ public class UTL_DimArrange
                 if (now == null || Math.Abs(now.Pos - it.Target) > Done) { it.Off = true; if (now != null) it.Pos = now.Pos; }
             }
         }
-        // 정리한 치수(형상 바깥)를 뷰마다 수평 / 수직 그룹으로 묶음. 같은 이름 그룹이 있으면 거기에 더함.
-        // 그룹 이름: DIMARR_H_뷰이름 (치수선이 가로 = 수평 치수), DIMARR_V_뷰이름 (치수선이 세로 = 수직 치수)
-        public static string GroupDims(Part part, Plan pl)
+        // ================= 치수 세트 (Chain / Baseline) =================
+        public class SetPlan
         {
-            int made = 0, added = 0, failed = 0;
-            var names = new List<string>();
-            foreach (var g in pl.Items.Where(i => i.Side != 0).GroupBy(i => new { V = i.V.Tag, i.Horiz }))
+            public bool Chain;                          // true = Chain, false = Baseline
+            public int Sub;                             // 수평 / 수직
+            public List<Item> M = new List<Item>();     // Chain 은 왼쪽(아래)부터, Baseline 은 짧은(안쪽) 것부터
+            public bool Done;                           // 만들고 원래 치수를 지움
+        }
+
+        // 세트로 묶을 수 있는 것 찾기. 줄(Level)은 Levels 에서 정한 그대로 쓴다.
+        public static List<SetPlan> PlanSets(Part part, Plan pl)
+        {
+            var res = new List<SetPlan>();
+            var inSet = SetMembers(part);
+            var cand = pl.Items.Where(i => i.Side != 0 && !i.Off && i.Level >= 0
+                                        && (i.Sub == UFConstants.UF_dim_horizontal_subtype || i.Sub == UFConstants.UF_dim_vertical_subtype)
+                                        && !inSet.Contains(i.D.Tag));
+            foreach (var g in cand.GroupBy(i => i.V.Tag.ToString() + "/" + i.Sub + "/" + i.Side))
             {
-                Item first = g.First();
-                string name = GroupName(first.V, first.Horiz);
-                Tag grp = FindGroup(name);
-                var add = new List<Tag>();
-                foreach (Item it in g)
+                var used = new HashSet<Item>();
+                int sub = g.First().Sub;
+                // Chain: 같은 줄, 끝이 이어지는 것
+                foreach (var lv in g.GroupBy(i => i.Level))
                 {
-                    if (grp != Tag.Null && InGroup(it.D.Tag, grp)) continue;   // 이미 들어 있음
-                    add.Add(it.D.Tag);
-                }
-                if (add.Count == 0) continue;
-                try
-                {
-                    if (grp == Tag.Null)
+                    var L = lv.OrderBy(i => i.A).ToList();
+                    var run = new List<Item> { L[0] };
+                    for (int k = 1; k <= L.Count; k++)
                     {
-                        ufs.Group.CreateGroup(add.ToArray(), add.Count, out grp);
-                        ufs.Obj.SetName(grp, name);
-                        made++; added += add.Count;
+                        if (k < L.Count && Math.Abs(run[run.Count - 1].B - L[k].A) < Tol) { run.Add(L[k]); continue; }
+                        if (run.Count >= 2) { res.Add(new SetPlan { Chain = true, Sub = sub, M = run }); used.UnionWith(run); }
+                        if (k < L.Count) run = new List<Item> { L[k] };
                     }
-                    else
-                        foreach (Tag t in add)
-                        {
-                            try { ufs.Group.AddMemberToGroup(t, grp); added++; }
-                            catch { failed++; }
-                        }
-                    names.Add(name);
                 }
-                catch (Exception ex) { failed += add.Count; try { s.LogFile.WriteLine("UTL_DimArrange: 그룹 실패 " + name + " " + ex.Message); } catch { } }
+                // Baseline: 같은 기준점(왼쪽/아래 끝 먼저, 다음 오른쪽/위 끝), 짧은 것부터 줄이 하나씩 바깥
+                foreach (bool byA in new[] { true, false })
+                {
+                    var rest = g.Where(i => !used.Contains(i)).ToList();
+                    foreach (Item seed in rest.OrderBy(i => i.Len))
+                    {
+                        if (used.Contains(seed)) continue;
+                        double key = byA ? seed.A : seed.B;
+                        var fam = rest.Where(i => !used.Contains(i) && Math.Abs((byA ? i.A : i.B) - key) < Tol)
+                                      .OrderBy(i => i.Len).ToList();
+                        var take = new List<Item> { fam[0] };
+                        for (int k = 1; k < fam.Count; k++)
+                        {
+                            Item prev = take[take.Count - 1];
+                            if (fam[k].Level == prev.Level + 1 && fam[k].Len > prev.Len + Tol) take.Add(fam[k]);
+                            else break;   // NX 는 세트 간격으로 줄을 다시 쌓으므로, 줄이 하나씩 이어진 것만
+                        }
+                        if (take.Count >= 2) { res.Add(new SetPlan { Chain = false, Sub = sub, M = take }); used.UnionWith(take); }
+                    }
+                }
             }
-            if (names.Count == 0 && failed == 0) return "";
-            string r = " · 그룹 " + string.Join(", ", names) + " (" + added + "개" + (made > 0 ? ", 새 그룹 " + made : "") + ")";
-            if (failed > 0) r += " · 그룹에 못 넣은 치수 " + failed;
-            return r;
+            return res;
         }
-        static string GroupName(DraftingView v, bool horiz)
+
+        static HashSet<Tag> SetMembers(Part part)
         {
-            string vn = (v.Name ?? "VIEW").ToUpperInvariant();
-            var sb = new StringBuilder();
-            foreach (char c in vn) sb.Append(char.IsLetterOrDigit(c) && c < 128 ? c : '_');   // 이름은 영문·숫자·_ 만
-            return (horiz ? "DIMARR_H_" : "DIMARR_V_") + sb;
-        }
-        // 작업 파트에서 이 이름의 그룹 찾기
-        static Tag FindGroup(string name)
-        {
-            Tag t = Tag.Null;
+            var h = new HashSet<Tag>();
             try
             {
-                while (true)
-                {
-                    ufs.Obj.CycleByName(name, ref t);
-                    if (t == Tag.Null) break;
-                    int ty, st;
-                    ufs.Obj.AskTypeAndSubtype(t, out ty, out st);
-                    if (ty == UFConstants.UF_group_type) return t;
-                }
+                foreach (DimensionSet ds in part.Annotations.DimensionSets)
+                    try { foreach (Dimension d in ds.GetAllSubDimensions()) h.Add(d.Tag); } catch { }
             }
             catch { }
-            return Tag.Null;
+            return h;
         }
-        static bool InGroup(Tag member, Tag grp)
+
+        // 세트 만들기: 원래 치수의 연관으로 세트를 새로 만들고, 스타일을 옮긴 뒤 원래 치수를 지움.
+        public static string MakeSets(Part part, List<SetPlan> plans, double pitch, out int made)
         {
-            try
+            made = 0;
+            int nc = 0, nb = 0, failed = 0, styleMiss = 0;
+            foreach (SetPlan sp in plans)
             {
-                int n; Tag[] mem;
-                ufs.Group.AskGroupData(grp, out mem, out n);
-                return mem != null && mem.Contains(member);
+                DimensionSet ds = null;
+                var datas = new List<DimensionData>();
+                try
+                {
+                    bool horiz = sp.Sub == UFConstants.UF_dim_horizontal_subtype;
+                    foreach (Item it in sp.M) datas.Add(MakeData(part, it.D));
+                    if (sp.Chain)
+                    {
+                        ChainDimension cs = horiz
+                            ? part.Annotations.DimensionSets.CreateHorizontalChainDimension(datas[0], sp.M[0].D.AnnotationOrigin)
+                            : part.Annotations.DimensionSets.CreateVerticalChainDimension(datas[0], sp.M[0].D.AnnotationOrigin);
+                        ds = cs;
+                        for (int k = 1; k < sp.M.Count; k++) cs.AddDimension(datas[k], sp.M[k].D.AnnotationOrigin, false);
+                    }
+                    else
+                    {
+                        BaselineDimension bs = horiz
+                            ? part.Annotations.DimensionSets.CreateHorizontalBaselineDimension(datas[0], sp.M[0].D.AnnotationOrigin)
+                            : part.Annotations.DimensionSets.CreateVerticalBaselineDimension(datas[0], sp.M[0].D.AnnotationOrigin);
+                        ds = bs;
+                        for (int k = 1; k < sp.M.Count; k++) bs.AddDimension(datas[k], sp.M[k].D.AnnotationOrigin, false);
+                        try { ufs.Drf.SetDimensionSetOffset(bs.Tag, pitch); } catch { }   // 세트 태그를 줘야 다시 쌓임
+                    }
+                    // 새 치수에 원래 치수의 스타일·덧붙인 글자 옮기기 (순서가 같을 때만)
+                    Dimension[] subs = ds.GetAllSubDimensions();
+                    if (subs != null && subs.Length == sp.M.Count)
+                    {
+                        for (int k = 0; k < subs.Length; k++) if (!CopyStyle(sp.M[k].D, subs[k])) styleMiss++;
+                    }
+                    else styleMiss += sp.M.Count;
+                    foreach (Item it in sp.M) ufs.Obj.DeleteObject(it.D.Tag);
+                    sp.Done = true;
+                    made++;
+                    if (sp.Chain) nc++; else nb++;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    if (ds != null && !sp.Done) { try { ufs.Obj.DeleteObject(ds.Tag); } catch { } }   // 반쯤 만든 세트 지우고 원래 치수는 둠
+                    try { s.LogFile.WriteLine("UTL_DimArrange: 세트 실패 " + string.Join(",", sp.M.Select(i => i.Name)) + " " + ex.Message); } catch { }
+                }
+                finally { foreach (DimensionData d in datas) try { d.Dispose(); } catch { } }
             }
-            catch { return false; }
+            if (plans.Count == 0) return "";
+            string r = " · 세트 Chain " + nc + ", Baseline " + nb;
+            if (failed > 0) r += " · 세트 실패 " + failed + " (원래 치수 그대로)";
+            if (styleMiss > 0) r += " · 스타일을 못 옮긴 치수 " + styleMiss;
+            return r;
         }
+
+        static DimensionData MakeData(Part part, Dimension d)
+        {
+            DimensionData dd = part.Annotations.NewDimensionData();
+            dd.SetAssociativity(1, new[] { CopyAssoc(part, d.GetFirstAssociativity()) });
+            dd.SetAssociativity(2, new[] { CopyAssoc(part, d.GetSecondAssociativity()) });
+            return dd;
+        }
+        // 원래 치수는 지울 것이므로 연관 정보를 새 객체에 옮겨 담음
+        static Associativity CopyAssoc(Part part, Associativity a)
+        {
+            Associativity n = part.Annotations.NewAssociativity();
+            n.FirstObject = a.FirstObject;
+            n.SecondObject = a.SecondObject;
+            n.ObjectView = a.ObjectView;
+            n.PointOption = a.PointOption;
+            n.LineOption = a.LineOption;
+            n.FirstDefinitionPoint = a.FirstDefinitionPoint;
+            n.SecondDefinitionPoint = a.SecondDefinitionPoint;
+            n.Angle = a.Angle;
+            n.PickPoint = a.PickPoint;
+            return n;
+        }
+        static bool CopyStyle(Dimension from, Dimension to)
+        {
+            bool ok = true;
+            try { to.SetDimensionPreferences(from.GetDimensionPreferences()); } catch { ok = false; }   // 공차·소수 자리 포함
+            try { to.SetLineAndArrowPreferences(from.GetLineAndArrowPreferences()); } catch { ok = false; }
+            try { to.SetLetteringPreferences(from.GetLetteringPreferences()); } catch { ok = false; }
+            try { to.SetAppendedText(from.GetAppendedText()); } catch { ok = false; }
+            return ok;
+        }
+
         public static void Restore(Dictionary<Tag, Point3d> orig, Dictionary<Tag, double> origOffset)
         {
             foreach (var kv in origOffset)
