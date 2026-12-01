@@ -1,0 +1,19 @@
+! UTL_Save.men - hide NX standard Save and add UTL_Save.dll as 'Save'
+! Put this file in <custom dir>\startup  (e.g. C:\NXApp\SEMES\05_NXUtility\startup)
+! Put UTL_Save.dll and UTL_Save.txt in <custom dir>\application
+VERSION 170
+
+EDIT UG_GATEWAY_MAIN_MENUBAR
+
+! hide NX standard Save
+HIDE UG_FILE_SAVE_PART
+
+! new Save button (shown where the standard Save was)
+AFTER UG_FILE_SAVE_PART
+   BUTTON SEMES_FILE_SAVE
+   LABEL Save
+   MESSAGE Check required attributes, then save
+   BITMAP save
+   ACCELERATOR Ctrl+S
+   ACTIONS UTL_Save.dll
+END_OF_AFTER
